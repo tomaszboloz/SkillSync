@@ -618,6 +618,41 @@ impl UpdateOrchestrator {
         })
     }
 
+    pub fn supports_automatic_update(skill: &SkillMetadata) -> bool {
+        if skill.item_type == ManagedItemType::Skill {
+            return true;
+        }
+        let mut locations = skill.installed_locations.clone();
+        if !locations.contains(&skill.path) {
+            locations.push(skill.path.clone());
+        }
+        let Ok(canonical_targets) = Self::resolve_locations(&locations) else {
+            return false;
+        };
+        canonical_targets.iter().all(|target| {
+            let Ok(manifest) = ManagedManifest::validate(&skill.item_type, target) else {
+                return false;
+            };
+            GitService::is_git_repository(target)
+                || Self::has_safe_adapter(&skill.item_type, &manifest, target)
+        })
+    }
+
+    fn has_safe_adapter(
+        item_type: &ManagedItemType,
+        manifest: &ManagedManifestKind,
+        target: &Path,
+    ) -> bool {
+        (*item_type == ManagedItemType::Mcp
+            && *manifest == ManagedManifestKind::LaravelBoost
+            && McpService::is_laravel_boost_project(target))
+            || (*item_type == ManagedItemType::Plugin
+                && *manifest == ManagedManifestKind::Plugin
+                && (ClaudePluginService::installation_for_path(target).is_some()
+                    || ClaudePluginService::marketplace_for_path(target).is_some()
+                    || CodexPluginService::installation_for_path(target).is_some()))
+    }
+
     fn validate_plan(
         skill: &SkillMetadata,
         plan: &UpdatePlan,
@@ -628,14 +663,7 @@ impl UpdateOrchestrator {
                 ManagedManifest::validate(&skill.item_type, target).map_err(|reason| {
                     SkillSyncError::InvalidManifest(format!("{}: {reason}", target.display()))
                 })?;
-            let safe_adapter = (skill.item_type == ManagedItemType::Mcp
-                && manifest == ManagedManifestKind::LaravelBoost
-                && McpService::is_laravel_boost_project(target))
-                || (skill.item_type == ManagedItemType::Plugin
-                    && manifest == ManagedManifestKind::Plugin
-                    && (ClaudePluginService::installation_for_path(target).is_some()
-                        || ClaudePluginService::marketplace_for_path(target).is_some()
-                        || CodexPluginService::installation_for_path(target).is_some()));
+            let safe_adapter = Self::has_safe_adapter(&skill.item_type, &manifest, target);
             if !GitService::is_git_repository(target)
                 && skill.item_type != ManagedItemType::Skill
                 && !safe_adapter

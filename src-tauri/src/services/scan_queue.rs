@@ -88,7 +88,9 @@ fn upstream_cache_key(skill: &SkillMetadata) -> String {
         skill.branch_or_tag.as_deref().unwrap_or_default().trim(),
         skill.item_type,
         skill.is_git_repo,
-        if skill.item_type == crate::models::skill::ManagedItemType::Plugin {
+        if skill.item_type == crate::models::skill::ManagedItemType::Plugin
+            || (!skill.is_git_repo && skill.item_type == crate::models::skill::ManagedItemType::Mcp)
+        {
             skill.path.to_str().unwrap_or_default()
         } else if !skill.is_git_repo
             && skill.item_type == crate::models::skill::ManagedItemType::Skill

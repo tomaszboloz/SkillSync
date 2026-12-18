@@ -303,9 +303,21 @@ impl ClaudePluginService {
         Self::plugins_root_for(path).is_some_and(|root| path.starts_with(root.join("cache")))
     }
 
+    pub fn is_claude_internal_storage_path(path: &Path) -> bool {
+        Self::plugins_root_for(path).is_some_and(|root| {
+            path.starts_with(root.join("synced"))
+                || path.starts_with(root.join(".trash"))
+                || path.starts_with(root.join("data"))
+        })
+    }
+
     pub fn is_claude_plugin_managed_path(path: &Path) -> bool {
         Self::plugins_root_for(path).is_some_and(|root| {
-            path.starts_with(root.join("cache")) || path.starts_with(root.join("marketplaces"))
+            path.starts_with(root.join("cache"))
+                || path.starts_with(root.join("marketplaces"))
+                || path.starts_with(root.join("synced"))
+                || path.starts_with(root.join(".trash"))
+                || path.starts_with(root.join("data"))
         })
     }
 
@@ -650,5 +662,28 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn recognizes_claude_internal_synced_trash_and_data_paths() {
+        let home = std::env::temp_dir().join(format!(
+            "skillsync-claude-synced-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let plugins = home.join(".claude/plugins");
+        let synced = plugins.join("synced/bucket-1/searchfit-seo~g2");
+        let trash = plugins.join(".trash/old-plugin");
+        let data = plugins.join("data/plugin-state");
+        let standalone = plugins.join("impeccable");
+
+        assert!(ClaudePluginService::is_claude_internal_storage_path(
+            &synced
+        ));
+        assert!(ClaudePluginService::is_claude_internal_storage_path(&trash));
+        assert!(ClaudePluginService::is_claude_internal_storage_path(&data));
+        assert!(!ClaudePluginService::is_claude_internal_storage_path(
+            &standalone
+        ));
+        assert!(ClaudePluginService::is_claude_plugin_managed_path(&synced));
     }
 }

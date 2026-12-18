@@ -2,6 +2,20 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.4.8] - 2026-12-18
+
+### Fixed
+
+- Excluded Claude Code / Claude.ai internal storage directories (`~/.claude/plugins/synced`,
+  `~/.claude/plugins/.trash`, `~/.claude/plugins/data`) from plugin and skill discovery
+  so cloud-synced buckets (such as `searchfit-seo~g2`) never trigger failed updates.
+- Extracted `UpdateOrchestrator::supports_automatic_update` and gated upstream release
+  eligibility for non-Git `Plugin` and `Mcp` items without an explicit owner adapter:
+  monitor-only plugins (e.g., `impeccable`, `no-ai-slop`, IDE-managed plugins) retain
+  upstream version and compatibility details for read-only inspection without setting
+  `updateAvailable = true` or breaking **Update All**.
+- Isolated non-Git MCP cache keys by path in `ScanQueue`.
+
 ## [1.4.7] - 2026-12-18
 
 ### Security
@@ -361,4 +375,5 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.
 [1.4.5]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.5
 [1.4.6]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.6
 [1.4.7]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.7
+[1.4.8]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.8
 [1.3.1]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.3.1

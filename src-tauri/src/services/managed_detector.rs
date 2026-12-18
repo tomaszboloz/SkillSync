@@ -61,6 +61,10 @@ impl ManagedItemDetector {
                     continue;
                 }
                 if item_type == ManagedItemType::Plugin {
+                    if ClaudePluginService::is_claude_internal_storage_path(path) {
+                        entries.skip_current_dir();
+                        continue;
+                    }
                     if ClaudePluginService::is_claude_cache_path(path)
                         && ClaudePluginService::installation_for_path(path).is_none()
                     {
@@ -761,6 +765,26 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].path, cache_dir);
         assert_eq!(items[0].current_version, "1.0.6");
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn skips_claude_ai_synced_bucket_plugins() {
+        let path = root("claude-synced");
+        let plugins = path.join(".claude/plugins");
+        let synced_plugin = plugins.join("synced/bucket-id/searchfit-seo~g2");
+        fs::create_dir_all(synced_plugin.join(".claude-plugin")).unwrap();
+        fs::write(
+            synced_plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"searchfit-seo","version":"1.0.0","repository":"https://github.com/searchfit/searchfit-seo"}"#,
+        )
+        .unwrap();
+
+        let items = ManagedItemDetector::scan_paths(&[monitored(
+            plugins.clone(),
+            MonitoredPathType::Plugin,
+        )]);
+        assert!(items.is_empty());
         let _ = fs::remove_dir_all(path);
     }
 }
