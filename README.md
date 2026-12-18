@@ -2,7 +2,7 @@
 
 > SkillSync is a desktop **skill management tool** that helps you **update skills**, track versions, and safely sync prompt skills across AI agent projects.
 
-> **v1.4.8:** Skips Claude.ai internal cloud-sync storage (`~/.claude/plugins/synced`) and marks non-Git monitor-only plugins/MCPs without an owner CLI adapter as read-only so **Update All** never fails on unupdatable manifests; builds on `v1.4.7` Git/Claude fixes and clean `npm`/`cargo audit` results. See the evidence-backed [GAP register](docs/GAP_REGISTER.md).
+> **v1.4.9:** Classifies Claude CLI marketplace history/ownership blocks (`may belong to somebody else now`) clearly without retrying them in **Update All**, builds on `v1.4.8` synced-storage filtering & monitor-only non-Git plugin checks and `v1.4.7` Git/Claude/security updates. See the evidence-backed [GAP register](docs/GAP_REGISTER.md).
 
 > **Resource accounting:** the main list contains only actionable update
 > targets with a verified upstream source. A Git repository with many

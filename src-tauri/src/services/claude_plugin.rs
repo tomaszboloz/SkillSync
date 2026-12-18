@@ -268,10 +268,10 @@ impl ClaudePluginService {
             } else {
                 stderr
             };
-            return Err(SkillSyncError::FileSystem(format!(
-                "Claude Code nie zaktualizował marketplace {}: {}",
-                marketplace.name, detail
-            )));
+            return Err(Self::classify_marketplace_update_error(
+                &marketplace.name,
+                &detail,
+            ));
         }
 
         let refreshed = Self::marketplace_for_path(&marketplace.install_path).ok_or_else(|| {
@@ -297,6 +297,20 @@ impl ClaudePluginService {
             )));
         }
         Ok(vec![target_location])
+    }
+
+    fn classify_marketplace_update_error(marketplace_name: &str, detail: &str) -> SkillSyncError {
+        if detail.contains("may belong to somebody else")
+            || detail.contains("extraKnownMarketplaces")
+        {
+            SkillSyncError::UnsupportedUpdateMethod(format!(
+                "Claude Code wstrzymał automatyczną aktualizację marketplace {marketplace_name}: historia GitHub została zmieniona (możliwa zmiana właściciela repozytorium). Dotychczasowa instalacja nadal działa; jeśli ufasz nowemu repozytorium, usuń i dodaj marketplace ponownie w Claude Code. Szczegóły CLI: {detail}"
+            ))
+        } else {
+            SkillSyncError::FileSystem(format!(
+                "Claude Code nie zaktualizował marketplace {marketplace_name}: {detail}"
+            ))
+        }
     }
 
     pub fn is_claude_cache_path(path: &Path) -> bool {
@@ -685,5 +699,21 @@ mod tests {
             &standalone
         ));
         assert!(ClaudePluginService::is_claude_plugin_managed_path(&synced));
+    }
+
+    #[test]
+    fn classifies_marketplace_ownership_refusal_as_unsupported_method() {
+        let err = ClaudePluginService::classify_marketplace_update_error(
+            "claude-superskills",
+            "Not updated: this GitHub address may belong to somebody else now.",
+        );
+        assert!(matches!(err, SkillSyncError::UnsupportedUpdateMethod(_)));
+        assert!(err
+            .to_string()
+            .contains("historia GitHub została zmieniona"));
+
+        let fs_err =
+            ClaudePluginService::classify_marketplace_update_error("demo", "network timeout");
+        assert!(matches!(fs_err, SkillSyncError::FileSystem(_)));
     }
 }

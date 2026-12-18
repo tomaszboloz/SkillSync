@@ -16,6 +16,11 @@ interface DirtyUpdateConfirmation {
   reason: string;
 }
 
+const isBlockedUpdateMethodError = (message: string): boolean =>
+  message.includes("Nieobsługiwany automatyczny sposób aktualizacji") ||
+  message.includes("may belong to somebody else") ||
+  message.includes("historia GitHub została zmieniona");
+
 export const formatError = (err: unknown, fallback: string): string => {
   if (typeof err === "string" && err.trim().length > 0) return err;
   if (err instanceof Error) return err.message;
@@ -271,13 +276,20 @@ export const useSkillStore = create<SkillState>()(
         const requiresConfirmation =
           !force &&
           message.includes("Katalog roboczy zawiera niezacommitowane zmiany");
+        const blocked = isBlockedUpdateMethodError(message);
         set((state) => {
           const idx = state.skills.findIndex((s) => s.id === skillId);
           if (idx !== -1) {
             state.skills[idx].status = "error";
+            if (blocked) {
+              state.skills[idx].updateAvailable = false;
+            }
           }
           if (state.selectedSkill?.id === skillId) {
             state.selectedSkill.status = "error";
+            if (blocked) {
+              state.selectedSkill.updateAvailable = false;
+            }
           }
           state.error = requiresConfirmation
             ? `Aktualizacja wymaga decyzji: ${message}`
@@ -489,17 +501,19 @@ export const useSkillStore = create<SkillState>()(
             e,
             `Nie udało się zaktualizować ${skill.name}`,
           );
+          const blocked = isBlockedUpdateMethodError(message);
           set((state) => {
             const idx = state.skills.findIndex((s) => s.id === skill.id);
             if (idx !== -1) {
               state.skills[idx].status = "error";
               // Keep the update actionable after the user resolves the
-              // underlying cause (for example, a dirty Git worktree).
-              state.skills[idx].updateAvailable = true;
+              // underlying cause (for example, a dirty Git worktree), unless
+              // the update method itself is unsupported or security-blocked.
+              state.skills[idx].updateAvailable = !blocked;
             }
             if (state.selectedSkill?.id === skill.id) {
               state.selectedSkill.status = "error";
-              state.selectedSkill.updateAvailable = true;
+              state.selectedSkill.updateAvailable = !blocked;
             }
             state.error = message;
             state.resourceErrors[skill.id] = message;

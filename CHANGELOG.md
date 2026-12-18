@@ -2,6 +2,18 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.4.9] - 2026-12-18
+
+### Fixed
+
+- Classified Claude Code CLI marketplace ownership/history-rewrite refusals
+  (`"may belong to somebody else now"`) as `UnsupportedUpdateMethod` instead of
+  misleading `FileSystem` errors, clearly explaining that the installed version
+  still works and manual re-registration in Claude Code is required if trusted.
+- Cleared `updateAvailable` when an update fails with a blocked or unsupported
+  update method (`isBlockedUpdateMethodError`) in `useSkillStore`, keeping the
+  error badge on the owning resource while stopping repeated **Update All** retries.
+
 ## [1.4.8] - 2026-12-18
 
 ### Fixed
@@ -376,4 +388,5 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.
 [1.4.6]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.6
 [1.4.7]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.7
 [1.4.8]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.8
+[1.4.9]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.9
 [1.3.1]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.3.1

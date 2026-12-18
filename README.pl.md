@@ -2,7 +2,7 @@
 
 > SkillSync to desktopowy menedżer skills AI: wykrywa prawidłowe manifesty, porównuje wersje z upstreamem i wykonuje aktualizację z kopią zapasową oraz rollbackiem. Jeśli szukasz odpowiedzi na pytanie „jak zaktualizować skills w Claude Code, Codexie lub Gemini”, zacznij od **Aktualizacje**, sprawdź changelog i uruchom aktualizację wybranego skilla.
 
-> **v1.4.8:** Pomija wewnętrzne katalogi chmurowej synchronizacji Claude.ai (`~/.claude/plugins/synced`) i oznacza nie-Gitowe pluginy/MCP bez adaptera CLI jako monitorowane tylko do odczytu, dzięki czemu **Aktualizuj wszystko** nie zawodzi na nieaktualizowalnych manifestach; rozwija poprawki `v1.4.7` i czyste audyty `npm`/`cargo audit`. Zobacz [rejestr GAP](docs/GAP_REGISTER.md) z dowodami i testami.
+> **v1.4.9:** Rozróżnia blokady bezpieczeństwa Claude Code przy przepisanej historii repozytorium marketplace (`may belong to somebody else now`) i wyklucza je z pętli **Aktualizuj wszystko**; rozwija poprawki `v1.4.8` oraz `v1.4.7`. Zobacz [rejestr GAP](docs/GAP_REGISTER.md) z dowodami i testami.
 
 > **Liczenie zasobów:** główna lista pokazuje wyłącznie zasoby, które mają
 > zweryfikowane źródło upstream. Repozytorium Git

@@ -60,4 +60,15 @@ describe("update failure ownership", () => {
     await useSkillStore.getState().checkGitHubUpdate("fastmcp");
     expect(useSkillStore.getState().resourceErrors).toEqual({});
   });
+  it("clears updateAvailable when an update is blocked by marketplace history verification", async () => {
+    vi.mocked(api.updateSingleSkill).mockRejectedValueOnce(
+      "Nieobsługiwany automatyczny sposób aktualizacji: historia GitHub została zmieniona",
+    );
+    await useSkillStore.getState().updateSkill("fastmcp");
+    const updated = useSkillStore
+      .getState()
+      .skills.find((item) => item.id === "fastmcp");
+    expect(updated?.status).toBe("error");
+    expect(updated?.updateAvailable).toBe(false);
+  });
 });
