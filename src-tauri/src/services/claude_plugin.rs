@@ -15,6 +15,9 @@ pub struct ClaudePluginInstallation {
     pub scope: String,
     pub install_path: PathBuf,
     pub plugins_root: PathBuf,
+    pub project_path: Option<PathBuf>,
+    pub git_commit_sha: Option<String>,
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -28,15 +31,31 @@ pub struct ClaudePluginService;
 
 impl ClaudePluginService {
     pub fn plugin_version(path: &Path) -> Option<String> {
-        fs::read_to_string(path.join(".claude-plugin/plugin.json"))
-            .ok()
-            .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-            .and_then(|manifest| {
-                manifest
-                    .get("version")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-            })
+        for relative in [
+            ".claude-plugin/plugin.json",
+            ".codex-plugin/plugin.json",
+            ".cursor-plugin/plugin.json",
+            "plugin.json",
+        ] {
+            let version = fs::read_to_string(path.join(relative))
+                .ok()
+                .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+                .and_then(|manifest| {
+                    manifest
+                        .get("version")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                });
+            if version.is_some() {
+                return version;
+            }
+        }
+        Self::installation_for_path(path)
+            .and_then(|installation| installation.version)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     }
 
     pub fn installation_for_path(path: &Path) -> Option<ClaudePluginInstallation> {
@@ -45,12 +64,20 @@ impl ClaudePluginService {
         let plugins = registry.get("plugins")?.as_object()?;
         let canonical_path = fs::canonicalize(path).ok()?;
 
+        let mut matches: Vec<ClaudePluginInstallation> = Vec::new();
         for (identifier, entries) in plugins {
-            for entry in entries.as_array()? {
-                let install_path = entry.get("installPath")?.as_str()?;
-                let install_path = PathBuf::from(install_path);
+            let Some(entry_list) = entries.as_array() else {
+                continue;
+            };
+            for entry in entry_list {
+                let Some(install_path_str) =
+                    entry.get("installPath").and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let install_path = PathBuf::from(install_path_str);
                 if fs::canonicalize(&install_path).ok().as_ref() == Some(&canonical_path) {
-                    return Some(ClaudePluginInstallation {
+                    matches.push(ClaudePluginInstallation {
                         identifier: identifier.to_string(),
                         scope: entry
                             .get("scope")
@@ -58,9 +85,95 @@ impl ClaudePluginService {
                             .unwrap_or("user")
                             .to_string(),
                         install_path,
-                        plugins_root,
+                        plugins_root: plugins_root.clone(),
+                        project_path: entry
+                            .get("projectPath")
+                            .and_then(serde_json::Value::as_str)
+                            .map(PathBuf::from),
+                        git_commit_sha: entry
+                            .get("gitCommitSha")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string),
+                        version: entry
+                            .get("version")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string),
                     });
                 }
+            }
+        }
+
+        // Prefer `user` scope when the same cache path is registered under multiple scopes.
+        matches
+            .iter()
+            .position(|inst| inst.scope == "user")
+            .or_else(|| matches.iter().position(|inst| inst.scope == "project"))
+            .or(if matches.is_empty() { None } else { Some(0) })
+            .map(|idx| matches.swap_remove(idx))
+    }
+
+    pub fn has_active_cache_for_marketplace_plugin(path: &Path) -> bool {
+        let Some(marketplace) = Self::marketplace_for_path(path) else {
+            return false;
+        };
+        let Ok(canonical_path) = fs::canonicalize(path) else {
+            return false;
+        };
+        if canonical_path == marketplace.install_path {
+            return false;
+        }
+        let Some(registry) = Self::read_registry(&marketplace.plugins_root) else {
+            return false;
+        };
+        let Some(plugins) = registry
+            .get("plugins")
+            .and_then(serde_json::Value::as_object)
+        else {
+            return false;
+        };
+        let plugin_name = Self::manifest_plugin_name(path).or_else(|| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+        });
+        let Some(plugin_name) = plugin_name else {
+            return false;
+        };
+        let identifier = format!("{plugin_name}@{}", marketplace.name);
+        plugins
+            .get(&identifier)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry
+                        .get("installPath")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|p| fs::canonicalize(p).ok())
+                        .is_some_and(|resolved| resolved.exists() && resolved != canonical_path)
+                })
+            })
+    }
+
+    fn manifest_plugin_name(path: &Path) -> Option<String> {
+        for relative in [
+            ".claude-plugin/plugin.json",
+            ".codex-plugin/plugin.json",
+            ".cursor-plugin/plugin.json",
+            "plugin.json",
+        ] {
+            let name = fs::read_to_string(path.join(relative))
+                .ok()
+                .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+                .and_then(|manifest| {
+                    manifest
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                });
+            if name.is_some() {
+                return name;
             }
         }
         None
@@ -85,16 +198,35 @@ impl ClaudePluginService {
         let registry = fs::read_to_string(plugins_root.join("known_marketplaces.json"))
             .ok()
             .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())?;
-        let entry = registry.as_object()?.iter().find_map(|(name, value)| {
-            let registered = value.get("installLocation")?.as_str()?;
-            let registered = fs::canonicalize(registered).ok()?;
-            (registered == install_path).then(|| ClaudeMarketplaceInstallation {
-                name: name.clone(),
-                install_path: install_path.clone(),
-                plugins_root: plugins_root.clone(),
-            })
-        })?;
-        Some(entry)
+        let mut best: Option<(usize, ClaudeMarketplaceInstallation)> = None;
+        for (name, value) in registry.as_object()? {
+            let Some(registered_str) = value
+                .get("installLocation")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let Ok(registered) = fs::canonicalize(registered_str) else {
+                continue;
+            };
+            if install_path == registered || install_path.starts_with(&registered) {
+                let depth = registered.components().count();
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_depth, _)| depth > *best_depth)
+                {
+                    best = Some((
+                        depth,
+                        ClaudeMarketplaceInstallation {
+                            name: name.clone(),
+                            install_path: registered,
+                            plugins_root: plugins_root.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        best.map(|(_, entry)| entry)
     }
 
     pub fn update_marketplace(path: &Path) -> Result<Vec<PathBuf>, SkillSyncError> {
@@ -104,6 +236,12 @@ impl ClaudePluginService {
                 path.display()
             ))
         })?;
+        let requested_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let relative = requested_path
+            .strip_prefix(&marketplace.install_path)
+            .ok()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         let cli = Self::resolve_cli().ok_or_else(|| {
             SkillSyncError::UnsupportedUpdateMethod(
                 "Nie znaleziono Claude Code CLI. Ustaw SKILLSYNC_CLAUDE_CLI albo zainstaluj Claude Code i spróbuj ponownie."
@@ -142,19 +280,33 @@ impl ClaudePluginService {
                 marketplace.name
             ))
         })?;
-        if ManagedManifest::validate_plugin(&refreshed.install_path).is_err()
-            && !refreshed.install_path.join("marketplace.json").is_file()
+        let target_location = if relative.as_os_str().is_empty() {
+            refreshed.install_path.clone()
+        } else {
+            refreshed.install_path.join(&relative)
+        };
+        if ManagedManifest::validate_plugin(&target_location).is_err()
+            && !target_location.join("marketplace.json").is_file()
+            && !target_location
+                .join(".claude-plugin/marketplace.json")
+                .is_file()
         {
             return Err(SkillSyncError::IntegrityCheckFailed(format!(
                 "Marketplace {} nie pozostawił poprawnego manifestu po aktualizacji",
                 marketplace.name
             )));
         }
-        Ok(vec![refreshed.install_path])
+        Ok(vec![target_location])
     }
 
     pub fn is_claude_cache_path(path: &Path) -> bool {
         Self::plugins_root_for(path).is_some_and(|root| path.starts_with(root.join("cache")))
+    }
+
+    pub fn is_claude_plugin_managed_path(path: &Path) -> bool {
+        Self::plugins_root_for(path).is_some_and(|root| {
+            path.starts_with(root.join("cache")) || path.starts_with(root.join("marketplaces"))
+        })
     }
 
     pub fn update(path: &Path) -> Result<Vec<PathBuf>, SkillSyncError> {
@@ -174,6 +326,19 @@ impl ClaudePluginService {
         let mut command = Command::new(&cli);
         if let Some(path) = Self::runtime_path(&cli) {
             command.env("PATH", path);
+        }
+        if matches!(installation.scope.as_str(), "project" | "local") {
+            let project_path = installation
+                .project_path
+                .as_deref()
+                .filter(|dir| dir.is_dir())
+                .ok_or_else(|| {
+                    SkillSyncError::UnsupportedUpdateMethod(format!(
+                        "Instalacja {} (scope: {}) nie ma dostępnego katalogu projektu (`projectPath`) wymaganego przez Claude Code CLI",
+                        installation.identifier, installation.scope
+                    ))
+                })?;
+            command.current_dir(project_path);
         }
         let output = command
             .args([
@@ -209,6 +374,7 @@ impl ClaudePluginService {
             &installation.plugins_root,
             &installation.identifier,
             &installation.scope,
+            installation.project_path.as_deref(),
         );
         if locations.is_empty()
             || locations
@@ -289,10 +455,16 @@ impl ClaudePluginService {
         std::env::join_paths(directories).ok()
     }
 
-    fn active_locations(plugins_root: &Path, identifier: &str, scope: &str) -> Vec<PathBuf> {
+    fn active_locations(
+        plugins_root: &Path,
+        identifier: &str,
+        scope: &str,
+        project_path: Option<&Path>,
+    ) -> Vec<PathBuf> {
         let Some(registry) = Self::read_registry(plugins_root) else {
             return Vec::new();
         };
+        let canonical_project = project_path.and_then(|p| fs::canonicalize(p).ok());
         registry
             .get("plugins")
             .and_then(serde_json::Value::as_object)
@@ -301,6 +473,17 @@ impl ClaudePluginService {
             .into_iter()
             .flatten()
             .filter(|entry| entry.get("scope").and_then(serde_json::Value::as_str) == Some(scope))
+            .filter(|entry| {
+                let Some(ref expected) = canonical_project else {
+                    return true;
+                };
+                entry
+                    .get("projectPath")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|p| fs::canonicalize(p).ok())
+                    .as_ref()
+                    == Some(expected)
+            })
             .filter_map(|entry| entry.get("installPath").and_then(serde_json::Value::as_str))
             .map(PathBuf::from)
             .collect()
@@ -388,6 +571,82 @@ mod tests {
         assert_eq!(
             installation.install_path,
             fs::canonicalize(marketplace).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn resolves_nested_marketplace_plugin_and_registry_version_fallback() {
+        let home = std::env::temp_dir().join(format!(
+            "skillsync-claude-nested-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let plugins = home.join(".claude/plugins");
+        let marketplace_root = plugins.join("marketplaces/headroom-marketplace");
+        let nested_plugin = marketplace_root.join("plugins/headroom-snip");
+        let cache_install = plugins.join("cache/org/session-report/0.9.1");
+        fs::create_dir_all(nested_plugin.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(cache_install.join(".claude-plugin")).unwrap();
+        fs::write(
+            nested_plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"headroom-snip","version":"0.46.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            cache_install.join(".claude-plugin/plugin.json"),
+            r#"{"name":"session-report","description":"no version here"}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugins.join("known_marketplaces.json"),
+            serde_json::json!({
+                "headroom-marketplace": {
+                    "source": {"source": "github", "repo": "chopratejas/headroom"},
+                    "installLocation": marketplace_root,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            plugins.join("installed_plugins.json"),
+            serde_json::json!({
+                "plugins": {
+                    "session-report@org": [{
+                        "scope": "local",
+                        "projectPath": "/tmp/project",
+                        "installPath": cache_install,
+                        "version": "0.9.1",
+                        "gitCommitSha": "172920731eedf414e9b22ae60017d9a5b6c9f81f"
+                    }, {
+                        "scope": "user",
+                        "installPath": cache_install,
+                        "version": "0.9.1",
+                        "gitCommitSha": "172920731eedf414e9b22ae60017d9a5b6c9f81f"
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let nested = ClaudePluginService::marketplace_for_path(&nested_plugin).unwrap();
+        assert_eq!(nested.name, "headroom-marketplace");
+        assert_eq!(
+            nested.install_path,
+            fs::canonicalize(&marketplace_root).unwrap()
+        );
+
+        let inst = ClaudePluginService::installation_for_path(&cache_install).unwrap();
+        assert_eq!(inst.scope, "user");
+        assert_eq!(
+            inst.git_commit_sha.as_deref(),
+            Some("172920731eedf414e9b22ae60017d9a5b6c9f81f")
+        );
+        assert_eq!(
+            ClaudePluginService::plugin_version(&cache_install).as_deref(),
+            Some("0.9.1")
         );
 
         let _ = fs::remove_dir_all(home);

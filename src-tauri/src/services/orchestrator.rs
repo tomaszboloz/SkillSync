@@ -116,7 +116,9 @@ impl UpdateOrchestrator {
         // manifest. This catches stale aliases and nested package paths after
         // a checkout before the UI persists an optimistic version.
         let mut observed_versions = Vec::new();
-        for target in canonical_targets {
+        let verification_targets: &[PathBuf] =
+            resolved_locations.as_deref().unwrap_or(canonical_targets);
+        for target in verification_targets {
             if !Self::verify_integrity(&skill.item_type, target) {
                 Self::restore_snapshots(&snapshots);
                 return Err(SkillSyncError::IntegrityCheckFailed(format!(
@@ -162,18 +164,27 @@ impl UpdateOrchestrator {
             SkillStatus::UpToDate
         };
         updated.update_compatibility = update_still_available.then(|| {
-            format!(
-                "Composer retained {} while upstream offers {}; check the package constraint in composer.json.",
-                current_version, latest_version
-            )
+            if updated.item_type == ManagedItemType::Mcp {
+                format!(
+                    "Composer retained {} while upstream offers {}; check the package constraint in composer.json.",
+                    current_version, latest_version
+                )
+            } else {
+                format!(
+                    "Zaktualizowano do {}, podczas gdy upstream wskazuje {}.",
+                    current_version, latest_version
+                )
+            }
         });
         updated.last_checked = chrono::Utc::now();
         if let Some(branch) = tracked_branch {
             updated.branch_or_tag = Some(branch);
         }
         if let Some(locations) = resolved_locations {
-            updated.path = locations[0].clone();
-            updated.installed_locations = locations;
+            if let Some(first) = locations.first() {
+                updated.path = first.clone();
+                updated.installed_locations = locations;
+            }
         }
 
         Ok(updated)
@@ -232,10 +243,12 @@ impl UpdateOrchestrator {
         })?;
         let version = match (label, first) {
             ("Claude Code nie podał wersji pluginu", path) => {
-                ClaudePluginService::plugin_version(path)
+                ClaudePluginService::plugin_version(path).or_else(|| GitService::get_head_tag(path))
             }
             ("Claude Code nie podał wersji marketplace", path) => {
                 ClaudePluginService::plugin_version(path)
+                    .or_else(|| GitService::get_head_tag(path))
+                    .or_else(|| Self::marketplace_manifest_version(path))
             }
             ("Codex nie pozostawił wersji w manifeście pluginu", path) => {
                 CodexPluginService::plugin_version(path)
@@ -747,29 +760,43 @@ impl UpdateOrchestrator {
                 })
                 .filter(|version| version != crate::services::detector::UNKNOWN_SKILL_VERSION),
             ManagedItemType::Plugin => {
-                for relative in [
-                    ".claude-plugin/plugin.json",
-                    ".codex-plugin/plugin.json",
-                    ".cursor-plugin/plugin.json",
-                    "plugin.json",
-                ] {
-                    let value = fs::read_to_string(path.join(relative))
-                        .ok()
-                        .and_then(|content| {
-                            serde_json::from_str::<serde_json::Value>(&content).ok()
-                        });
-                    if let Some(version) = value
-                        .as_ref()
-                        .and_then(|value| value.get("version"))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        return Some(version.trim_start_matches(['v', 'V']).to_string());
+                if GitService::is_git_repository(path) {
+                    if let Some(tag) = GitService::get_head_tag(path) {
+                        return Some(tag);
                     }
                 }
-                None
+                ClaudePluginService::plugin_version(path)
+                    .or_else(|| CodexPluginService::plugin_version(path))
+                    .map(|version| version.trim_start_matches(['v', 'V']).to_string())
             }
             ManagedItemType::Mcp => McpService::laravel_boost_version(path),
         }
+    }
+
+    fn marketplace_manifest_version(path: &Path) -> Option<String> {
+        for relative in [".claude-plugin/marketplace.json", "marketplace.json"] {
+            let Ok(content) = fs::read_to_string(path.join(relative)) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&content) else {
+                continue;
+            };
+            let version = manifest
+                .get("version")
+                .or_else(|| {
+                    manifest
+                        .get("metadata")
+                        .and_then(|meta| meta.get("version"))
+                })
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| v.trim_start_matches(['v', 'V']).to_string());
+            if version.is_some() {
+                return version;
+            }
+        }
+        None
     }
 
     pub fn update_skill_md_version(dir: &Path, new_version: &str) -> Result<(), SkillSyncError> {
@@ -1379,6 +1406,36 @@ mod tests {
 
         assert!(matches!(error, SkillSyncError::UnsupportedUpdateMethod(_)));
         assert_eq!(fs::read_to_string(dir.join("mcp.json")).unwrap(), original);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plugin_version_from_manifest_prefers_git_tag_and_registry_fallback() {
+        let dir = fixture_dir("plugin-version-tag");
+        fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            r#"{"name":"openspec","version":"1.15.0"}"#,
+        )
+        .unwrap();
+        let sig = git2::Signature::now("SkillSync", "tests@example.invalid").unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_path(Path::new(".claude-plugin/plugin.json"))
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+        let obj = repo.find_object(oid, None).unwrap();
+        repo.tag_lightweight("v2.4.1", &obj, false).unwrap();
+
+        assert_eq!(
+            UpdateOrchestrator::version_from_manifest(&ManagedItemType::Plugin, &dir).as_deref(),
+            Some("2.4.1")
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

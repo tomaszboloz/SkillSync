@@ -272,16 +272,7 @@ impl GitService {
         let commit = repo
             .find_reference(&remote_ref)
             .and_then(|reference| reference.peel_to_commit())?;
-        if allow_dirty_worktree {
-            Self::preserve_checkout_conflicts(path, &repo, &commit)?;
-        }
-        let mut checkout = CheckoutBuilder::new();
-        if allow_dirty_worktree {
-            checkout.force();
-        } else {
-            checkout.safe();
-        }
-        repo.checkout_tree(commit.as_object(), Some(&mut checkout))?;
+        Self::preserve_conflicts_and_checkout(path, &repo, &commit, allow_dirty_worktree)?;
 
         let local_ref = format!("refs/heads/{branch}");
         if repo.find_reference(&local_ref).is_ok() {
@@ -413,6 +404,7 @@ impl GitService {
                 path.to_str().unwrap_or("."),
                 "fetch",
                 "--tags",
+                "--force",
                 "origin",
             ])
             .output();
@@ -487,37 +479,76 @@ impl GitService {
             }
         };
 
-        if allow_dirty_worktree {
-            Self::preserve_checkout_conflicts(path, &repo, &commit)?;
-        }
+        Self::preserve_conflicts_and_checkout(path, &repo, &commit, allow_dirty_worktree)?;
+        repo.set_head_detached(commit.id())?;
 
-        // Checkout target commit
+        Ok(())
+    }
+
+    /// Preserve untracked/type-changed collisions, restore deleted tracked paths
+    /// from the index when clean-checking out safely, then check out `commit`.
+    /// Safe checkouts must both restore `WT_DELETED` entries to index state
+    /// (since `is_worktree_clean` intentionally permits deleted tracked files)
+    /// and set `recreate_missing(true)` so libgit2 does not abort with conflict.
+    fn preserve_conflicts_and_checkout(
+        path: &Path,
+        repo: &Repository,
+        commit: &Commit<'_>,
+        allow_dirty_worktree: bool,
+    ) -> Result<Option<PathBuf>, SkillSyncError> {
+        let preserved = Self::preserve_checkout_conflicts(path, repo, commit)?;
+        if !allow_dirty_worktree {
+            Self::restore_deleted_tracked_files(repo)?;
+        }
         let mut checkout = CheckoutBuilder::new();
+        checkout.recreate_missing(true);
         if allow_dirty_worktree {
             checkout.force();
         } else {
             checkout.safe();
         }
         repo.checkout_tree(commit.as_object(), Some(&mut checkout))?;
-        repo.set_head_detached(commit.id())?;
+        Ok(preserved)
+    }
 
+    fn restore_deleted_tracked_files(repo: &Repository) -> Result<(), SkillSyncError> {
+        let mut opts = StatusOptions::new();
+        opts.include_untracked(false)
+            .include_ignored(false)
+            .recurse_untracked_dirs(false);
+        let statuses = repo.statuses(Some(&mut opts))?;
+        let deleted: Vec<String> = statuses
+            .iter()
+            .filter(|entry| entry.status() == Status::WT_DELETED)
+            .filter_map(|entry| entry.path().ok().map(str::to_string))
+            .collect();
+        if deleted.is_empty() {
+            return Ok(());
+        }
+        let mut restore = CheckoutBuilder::new();
+        restore.force();
+        for rel in &deleted {
+            restore.path(rel);
+        }
+        repo.checkout_index(None, Some(&mut restore))?;
         Ok(())
     }
 
-    /// Preserve local files that Git cannot replace during a forced checkout.
+    /// Preserve local files that Git cannot replace during a checkout.
     ///
     /// `git status` intentionally ignores untracked files for the normal
     /// cleanliness check because skills commonly generate local files. Git
     /// still refuses a checkout when one of those files occupies a path that
     /// the target commit needs (most notably a local directory replacing a
-    /// tracked symlink, as used by gstack). Move only those collisions outside
-    /// the repository; the atomic snapshot created by the orchestrator remains
-    /// the rollback source for the complete pre-update tree.
+    /// tracked symlink, or a pre-existing untracked manifest). Move only those
+    /// collisions into `~/.skillsync/conflicts` outside monitored directories;
+    /// the atomic snapshot created by the orchestrator remains the rollback
+    /// source for the complete pre-update tree.
     fn preserve_checkout_conflicts(
         path: &Path,
         repo: &Repository,
         commit: &Commit<'_>,
-    ) -> Result<(), SkillSyncError> {
+    ) -> Result<Option<PathBuf>, SkillSyncError> {
         let tree = commit.tree()?;
         let mut options = StatusOptions::new();
         options
@@ -548,27 +579,33 @@ impl GitService {
         });
 
         if conflicts.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         let worktree_root = repo.workdir().unwrap_or(path);
-        let parent = worktree_root.parent().unwrap_or(worktree_root);
-        let conflict_root = parent.join(format!(
-            ".skillsync-conflicts-{}",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
+        let repo_slug = worktree_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("repo");
+        let conflict_root =
+            crate::services::backup::BackupService::get_conflicts_dir().join(format!(
+                "{}-{}",
+                repo_slug,
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ));
         fs::create_dir_all(&conflict_root)?;
 
         for relative in &conflicts {
             let source = worktree_root.join(relative);
-            if !fs::symlink_metadata(&source).is_ok() {
+            if fs::symlink_metadata(&source).is_err() {
                 continue;
             }
             let destination = conflict_root.join(relative);
             if let Some(destination_parent) = destination.parent() {
                 fs::create_dir_all(destination_parent)?;
             }
-            fs::rename(&source, &destination).map_err(|error| {
+            Self::move_path_preserving_cross_device(&source, &destination).map_err(|error| {
                 SkillSyncError::FileSystem(format!(
                     "Nie można zachować lokalnego konfliktu {} przed checkoutem: {}",
                     source.display(),
@@ -580,8 +617,51 @@ impl GitService {
         let manifest = conflict_root.join("README.txt");
         fs::write(
             manifest,
-            "SkillSync preserved local files before a forced Git update. Restore them manually if needed; the atomic SkillSync snapshot also contains the complete pre-update tree.\n",
+            "SkillSync preserved local files before a Git update. Restore them manually if needed; the atomic SkillSync snapshot also contains the complete pre-update tree.\n",
         )?;
+        Ok(Some(conflict_root))
+    }
+
+    fn move_path_preserving_cross_device(source: &Path, destination: &Path) -> std::io::Result<()> {
+        if fs::rename(source, destination).is_ok() {
+            return Ok(());
+        }
+        Self::copy_entry_recursively(source, destination)?;
+        let metadata = fs::symlink_metadata(source)?;
+        if metadata.is_dir() {
+            fs::remove_dir_all(source)
+        } else {
+            fs::remove_file(source)
+        }
+    }
+
+    fn copy_entry_recursively(source: &Path, destination: &Path) -> std::io::Result<()> {
+        let metadata = fs::symlink_metadata(source)?;
+        if metadata.file_type().is_symlink() {
+            let target = fs::read_link(source)?;
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, destination)?;
+            }
+            #[cfg(windows)]
+            {
+                if target.is_dir() {
+                    std::os::windows::fs::symlink_dir(target, destination)?;
+                } else {
+                    std::os::windows::fs::symlink_file(target, destination)?;
+                }
+            }
+            return Ok(());
+        }
+        if metadata.is_dir() {
+            fs::create_dir_all(destination)?;
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                Self::copy_entry_recursively(&entry.path(), &destination.join(entry.file_name()))?;
+            }
+            return Ok(());
+        }
+        fs::copy(source, destination)?;
         Ok(())
     }
 
@@ -611,7 +691,7 @@ impl GitService {
     }
 
     pub fn checkout_ref(path: &Path, target_ref: &str) -> Result<(), SkillSyncError> {
-        let repo = Repository::open(path)?;
+        let repo = Repository::discover(path)?;
 
         if !Self::is_worktree_clean(path)? {
             return Err(SkillSyncError::WorktreeDirty);
@@ -625,6 +705,7 @@ impl GitService {
                 "fetch",
                 "--all",
                 "--tags",
+                "--force",
             ])
             .output();
 
@@ -692,7 +773,7 @@ impl GitService {
             }
         };
 
-        repo.checkout_tree(commit.as_object(), None)?;
+        Self::preserve_conflicts_and_checkout(path, &repo, &commit, false)?;
         repo.set_head_detached(commit.id())?;
 
         Ok(())
@@ -872,5 +953,145 @@ mod tests {
         assert_eq!(restored.replace("\r\n", "\n"), "initial\n");
 
         let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn deleted_tracked_files_are_recreated_by_safe_tag_checkout() {
+        let path = committed_repo("deleted-recreate");
+        let repo = Repository::open(&path).unwrap();
+        fs::write(path.join("extra.txt"), "v1\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("extra.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let signature = git2::Signature::now("SkillSync test", "tests@example.invalid").unwrap();
+        let c1_oid = repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "v1",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+        repo.tag_lightweight("v1.0.0", c1.as_object(), false)
+            .unwrap();
+
+        fs::write(path.join("extra.txt"), "v2\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("extra.txt")).unwrap();
+        index.write().unwrap();
+        let tree2 = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let c2_oid = repo
+            .commit(Some("HEAD"), &signature, &signature, "v2", &tree2, &[&c1])
+            .unwrap();
+        let c2 = repo.find_commit(c2_oid).unwrap();
+        repo.tag_lightweight("v2.0.0", c2.as_object(), false)
+            .unwrap();
+
+        GitService::checkout_ref(&path, "v1.0.0").unwrap();
+        fs::remove_file(path.join("extra.txt")).unwrap();
+
+        GitService::fetch_and_checkout_tag(&path, "v2.0.0", false).unwrap();
+        assert_eq!(
+            fs::read_to_string(path.join("extra.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "v2\n"
+        );
+
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn untracked_colliding_files_are_preserved_outside_repo_parent() {
+        let root_parent = std::env::temp_dir().join(format!(
+            "skillsync-conflict-parent-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let slug = format!(
+            "sample-plugin-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let path = root_parent.join(&slug);
+        fs::create_dir_all(&path).unwrap();
+        let repo = Repository::init(&path).unwrap();
+        fs::write(path.join("SKILL.md"), "initial\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("SKILL.md")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("SkillSync test", "tests@example.invalid").unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &signature, &signature, "v1", &tree, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+
+        fs::create_dir_all(path.join(".claude-plugin")).unwrap();
+        fs::write(
+            path.join(".claude-plugin/plugin.json"),
+            "{\"version\":\"2.0.0\"}",
+        )
+        .unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_path(Path::new(".claude-plugin/plugin.json"))
+            .unwrap();
+        index.write().unwrap();
+        let tree2 = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let c2_oid = repo
+            .commit(Some("HEAD"), &signature, &signature, "v2", &tree2, &[&c1])
+            .unwrap();
+        let c2 = repo.find_commit(c2_oid).unwrap();
+        repo.tag_lightweight("v2.0.0", c2.as_object(), false)
+            .unwrap();
+
+        // Reset to v1 so `.claude-plugin/plugin.json` is absent, then create an untracked collision
+        repo.checkout_tree(c1.as_object(), Some(&mut CheckoutBuilder::new().force()))
+            .unwrap();
+        repo.set_head_detached(c1.id()).unwrap();
+        fs::create_dir_all(path.join(".claude-plugin")).unwrap();
+        fs::write(path.join(".claude-plugin/plugin.json"), "untracked-local").unwrap();
+
+        GitService::fetch_and_checkout_tag(&path, "v2.0.0", false).unwrap();
+
+        // Repo parent must stay clean (no .skillsync-conflicts-* next to plugins/marketplaces)
+        let sibling_conflicts: Vec<_> = fs::read_dir(&root_parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".skillsync-conflicts-")
+            })
+            .collect();
+        assert!(sibling_conflicts.is_empty());
+
+        // Preserved file must exist in ~/.skillsync/conflicts/<slug>-*
+        let conflicts_after: Vec<_> =
+            fs::read_dir(crate::services::backup::BackupService::get_conflicts_dir())
+                .unwrap()
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&slug))
+                })
+                .collect();
+        assert_eq!(conflicts_after.len(), 1);
+        assert_eq!(
+            fs::read_to_string(conflicts_after[0].join(".claude-plugin/plugin.json")).unwrap(),
+            "untracked-local"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join(".claude-plugin/plugin.json")).unwrap(),
+            "{\"version\":\"2.0.0\"}"
+        );
+
+        let _ = fs::remove_dir_all(&conflicts_after[0]);
+        let _ = fs::remove_dir_all(&root_parent);
     }
 }

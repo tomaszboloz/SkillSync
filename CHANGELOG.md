@@ -2,6 +2,41 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.4.7] - 2026-12-18
+
+### Security
+
+- Upgraded Rust dependencies (`tauri` 2.13.1, `tauri-plugin-updater` 2.14.1,
+  `zip` 9.10.0, `rustls` 0.23.49, `rustls-webpki` 0.103.17, `serde_json` 1.0.157,
+  `cookie` 0.18.4, `libz-sys` 1.1.33, `quinn-proto` 0.11.19, `quinn-udp` 0.5.16,
+  `url` 2.5.9, `webpki-roots` 1.0.12) to resolve all 23 `cargo audit` advisories.
+- Updated npm dependencies (`vite` 8.4.4, `vitest` 5.1.2, `@tauri-apps/*` 2.13+/2.14.1,
+  `eslint` 10.17.0, `lucide-react` 1.94.0, `@radix-ui/*`) with zero `npm audit`
+  vulnerabilities.
+
+### Fixed
+
+- Safe Git checkouts now restore `WT_DELETED` index entries, set
+  `CheckoutBuilder::recreate_missing(true)`, preserve untracked checkout
+  collisions unconditionally, use `--force` when fetching tags, and store
+  `.skillsync-conflicts-*` backups inside `~/.skillsync/conflicts/` instead of
+  polluting monitored marketplace parent directories.
+- Nested Claude marketplace plugins (e.g. `headroom-snip` inside
+  `headroom-marketplace`) now resolve through `ClaudePluginService::marketplace_for_path`
+  and update cleanly via `claude plugin marketplace update`, respecting
+  `project`/`local` `projectPath`, preferring `user` scope, falling back to
+  `gitCommitSha` and registry `version` when `.git` or manifest `version` is absent.
+- `UpdateOrchestrator` now verifies `resolved_locations` after owner-adapter
+  cache moves, reports `update_compatibility` accurately for non-MCP items,
+  prefers checked-out Git tags when resolving plugin versions (`spec-kit`, `OpenSpec`),
+  and routes `checkout_custom_version` through atomic repository transactions.
+- Discovery filters legacy `Skill` paths under `~/.claude/plugins/cache` and
+  `~/.claude/plugins/marketplaces`, skips uninstalled official catalog plugins
+  and duplicate marketplace sub-plugins with active caches, separates update
+  channels in `discovery_key`, and ranks `skills/<repo-name>` ahead of `skill-data/`.
+- Fixed TypeScript strict errors in `App.test.tsx`, `.meta.json` sidecar
+  cleanup in Rust integration tests, and Prettier formatting across frontend tests.
+
 ## [1.4.6] - 2026-10-07
 
 ### Fixed
@@ -323,4 +358,7 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.
 [1.4.2]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.2
 [1.4.3]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.3
 [1.4.4]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.4
+[1.4.5]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.5
+[1.4.6]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.6
+[1.4.7]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.4.7
 [1.3.1]: https://github.com/tomaszboloz/SkillSync/releases/tag/v1.3.1

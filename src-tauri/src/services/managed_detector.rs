@@ -60,19 +60,32 @@ impl ManagedItemDetector {
                     entries.skip_current_dir();
                     continue;
                 }
-                // Claude Code retains older cache versions after an update.
-                // Only its installed_plugins.json registry may select the
-                // active cache entry; displaying stale versions leads to a
-                // guaranteed failed update against an unmanaged directory.
-                if item_type == ManagedItemType::Plugin
-                    && ClaudePluginService::is_claude_cache_path(path)
-                    && ClaudePluginService::installation_for_path(path).is_none()
-                {
-                    continue;
+                if item_type == ManagedItemType::Plugin {
+                    if ClaudePluginService::is_claude_cache_path(path)
+                        && ClaudePluginService::installation_for_path(path).is_none()
+                    {
+                        continue;
+                    }
+                    if let Some(marketplace) = ClaudePluginService::marketplace_for_path(path) {
+                        let is_marketplace_root =
+                            fs::canonicalize(path).ok().as_ref() == Some(&marketplace.install_path);
+                        if !is_marketplace_root
+                            && !GitService::is_git_repository(&marketplace.install_path)
+                        {
+                            entries.skip_current_dir();
+                            continue;
+                        }
+                    }
                 }
                 let Ok(manifest) = ManagedManifest::validate(&item_type, path) else {
                     continue;
                 };
+                if item_type == ManagedItemType::Plugin
+                    && ClaudePluginService::has_active_cache_for_marketplace_plugin(path)
+                {
+                    entries.skip_current_dir();
+                    continue;
+                }
                 let candidate = Self::metadata_for(path, monitored, item_type.clone(), manifest);
                 // Two marketplaces may publish an item with the same display
                 // name. Their locations must not be merged into one update
@@ -111,7 +124,16 @@ impl ManagedItemDetector {
                     local_manifest_identity(&item.path, &item.item_type)
                 )
             });
-        format!("{}|{}", item.id, source.to_lowercase())
+        let channel = if ClaudePluginService::installation_for_path(&item.path).is_some() {
+            "claude-cache"
+        } else if ClaudePluginService::marketplace_for_path(&item.path).is_some() {
+            "claude-marketplace"
+        } else if CodexPluginService::installation_for_path(&item.path).is_some() {
+            "codex-plugin"
+        } else {
+            "generic"
+        };
+        format!("{}|{}|{}", item.id, channel, source.to_lowercase())
     }
 
     fn disambiguate_duplicate_ids(items: &mut [SkillMetadata]) {
@@ -182,7 +204,7 @@ impl ManagedItemDetector {
             ManagedManifestKind::Skill(_) => unreachable!("skills are handled by SkillDetector"),
         };
         let is_git_repo = GitService::is_git_repository(path);
-        let version = if version == UNKNOWN_MANAGED_VERSION && is_git_repo {
+        let version = if is_git_repo {
             GitService::get_head_tag(path).unwrap_or(version)
         } else {
             version
@@ -390,9 +412,10 @@ impl ManagedItemDetector {
                                         .and_then(serde_json::Value::as_str)?;
                                     let canonical = fs::canonicalize(install).ok()?;
                                     let current = fs::canonicalize(path).ok()?;
-                                    (canonical == current).then(|| {
-                                        entry.get("source").and_then(|source| source.get("repo"))
-                                    })
+                                    (canonical == current
+                                        || (GitService::is_git_repository(&canonical)
+                                            && current.starts_with(&canonical)))
+                                    .then(|| entry.get("source"))
                                 })
                             })
                             .flatten()
@@ -454,10 +477,11 @@ impl ManagedItemDetector {
     }
 
     fn is_ignored_directory(name: &std::ffi::OsStr) -> bool {
+        let s = name.to_string_lossy();
         matches!(
-            name.to_string_lossy().as_ref(),
+            s.as_ref(),
             ".git" | "node_modules" | "target" | "dist" | "vendor"
-        )
+        ) || s.starts_with(".skillsync-conflicts-")
     }
 }
 
@@ -626,6 +650,117 @@ mod tests {
             ManagedItemDetector::scan_paths(&[monitored(path.clone(), MonitoredPathType::Plugin)]);
         assert_eq!(items.len(), 2);
         assert_ne!(items[0].id, items[1].id);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn skips_uninstalled_official_catalog_plugins_and_prefers_git_tag_version() {
+        let path = root("catalog-and-tag");
+        let plugins = path.join(".claude/plugins");
+        let official = plugins.join("marketplaces/claude-plugins-official");
+        let uninstalled = official.join("plugins/cwc-makers");
+        fs::create_dir_all(uninstalled.join(".claude-plugin")).unwrap();
+        fs::write(
+            uninstalled.join(".claude-plugin/plugin.json"),
+            r#"{"name":"cwc-makers","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugins.join("known_marketplaces.json"),
+            serde_json::json!({
+                "claude-plugins-official": {
+                    "source": {"source": "github", "repo": "anthropics/claude-plugins-official"},
+                    "installLocation": official,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let git_plugin = path.join("spec-kit");
+        fs::create_dir_all(git_plugin.join(".claude-plugin")).unwrap();
+        let repo = git2::Repository::init(&git_plugin).unwrap();
+        fs::write(
+            git_plugin.join(".claude-plugin/plugin.json"),
+            r#"{"name":"spec-kit","version":"1.2.5"}"#,
+        )
+        .unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_path(Path::new(".claude-plugin/plugin.json"))
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("SkillSync", "tests@example.invalid").unwrap();
+        let oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+        let commit_obj = repo.find_object(oid, None).unwrap();
+        repo.tag_lightweight("v1.5.1", &commit_obj, false).unwrap();
+
+        let items = ManagedItemDetector::scan_paths(&[
+            monitored(plugins.join("marketplaces"), MonitoredPathType::Plugin),
+            monitored(git_plugin, MonitoredPathType::Plugin),
+        ]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "spec-kit");
+        assert_eq!(items[0].current_version, "1.5.1");
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn skips_marketplace_subplugin_when_active_cache_exists_and_keeps_distinct_channels() {
+        let path = root("cache-vs-marketplace");
+        let plugins = path.join(".claude/plugins");
+        let cache_dir = plugins.join("cache/openai-codex/codex/1.0.6");
+        let market_root = plugins.join("marketplaces/openai-codex");
+        let market_sub = market_root.join("plugins/codex");
+        fs::create_dir_all(cache_dir.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(market_sub.join(".claude-plugin")).unwrap();
+        let _ = git2::Repository::init(&market_root).unwrap();
+        fs::write(
+            cache_dir.join(".claude-plugin/plugin.json"),
+            r#"{"name":"codex","version":"1.0.6","repository":"https://github.com/openai/codex-plugin-cc"}"#,
+        )
+        .unwrap();
+        fs::write(
+            market_sub.join(".claude-plugin/plugin.json"),
+            r#"{"name":"codex","version":"1.0.5","repository":"https://github.com/openai/codex-plugin-cc"}"#,
+        )
+        .unwrap();
+        fs::write(
+            plugins.join("known_marketplaces.json"),
+            serde_json::json!({
+                "openai-codex": {
+                    "source": {"source": "github", "repo": "openai/codex-plugin-cc"},
+                    "installLocation": market_root,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            plugins.join("installed_plugins.json"),
+            serde_json::json!({
+                "plugins": {
+                    "codex@openai-codex": [{
+                        "scope": "user",
+                        "installPath": cache_dir,
+                        "version": "1.0.6"
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let items = ManagedItemDetector::scan_paths(&[
+            monitored(plugins.join("cache"), MonitoredPathType::Plugin),
+            monitored(plugins.join("marketplaces"), MonitoredPathType::Plugin),
+        ]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, cache_dir);
+        assert_eq!(items[0].current_version, "1.0.6");
         let _ = fs::remove_dir_all(path);
     }
 }

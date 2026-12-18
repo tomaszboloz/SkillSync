@@ -1,7 +1,7 @@
 {
   "name": "skillsync",
   "private": true,
-  "version": "1.4.6",
+  "version": "1.4.7",
   "description": "A secure, cross-platform desktop manager for discovering, checking, updating, and rolling back AI agent skills.",
   "author": "Tomasz Bołoz <https://www.damtox.pl>",
   "license": "MIT",
@@ -25,8 +25,10 @@
     "build:win": "python3 scripts/build_release.py --platform windows",
     "lint": "eslint src scripts --ext .ts,.tsx,.mjs",
     "check:loc": "node scripts/check-rust-function-loc.mjs",
+    "test": "vitest run",
     "test:unit": "vitest run",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "test:all": "npm run test:unit && cargo test --manifest-path src-tauri/Cargo.toml --tests"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.1.23",
@@ -58,6 +60,9 @@
     "@eslint/js": "^10.0.1",
     "@tailwindcss/postcss": "^4.3.3",
     "@tauri-apps/cli": "^2.11.4",
+    "@testing-library/jest-dom": "^7.0.1",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.7",
     "@types/node": "^26.6.1",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -67,6 +72,7 @@
     "eslint": "^10.10.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.7",
+    "jsdom": "^29.1.1",
     "postcss": "^8.5.28",
     "prettier": "^3.9.8",
     "tailwindcss": "^4.3.3",

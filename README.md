@@ -2,13 +2,7 @@
 
 > SkillSync is a desktop **skill management tool** that helps you **update skills**, track versions, and safely sync prompt skills across AI agent projects.
 
-> **v1.4.4:** Codex-owned plugin caches are filtered by the official registry,
-> active Codex plugins update through the Codex CLI, and duplicate cache/catalog
-> entries no longer inflate the resource count. Identical local manifests shared
-> across agent directories are now grouped as one logical resource. Nested Claude marketplaces such as Lex-Machina are discovered,
-> registered marketplace updates use the official Claude Code CLI, and
-> same-named resources from different repositories stay isolated. See the
-> evidence-backed [GAP register](docs/GAP_REGISTER.md).
+> **v1.4.7:** Safe Git checkouts restore deleted tracked files cleanly and keep conflict backups out of marketplace trees, nested Claude marketplace plugins update through Claude CLI with `projectPath` & registry fallbacks, plugin tag detection overrides stale manifest strings, and all npm & Cargo security advisories (`tauri-plugin-updater` 2.14.1 / `zip` 9.10.0 / `rustls` 0.23.49) are resolved. See the evidence-backed [GAP register](docs/GAP_REGISTER.md).
 
 > **Resource accounting:** the main list contains only actionable update
 > targets with a verified upstream source. A Git repository with many

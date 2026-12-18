@@ -43,8 +43,9 @@ pub(crate) async fn refresh(mut skill: SkillMetadata) -> Option<SkillMetadata> {
     }
     let installation = ClaudePluginService::installation_for_path(&skill.path)?;
     let (remote, sha) = pinned_source(&installation.plugins_root, &installation.identifier)?;
-    let head = GitService::get_head_commit(&skill.path)?;
-    skill.branch_or_tag = GitService::get_current_ref_name(&skill.path);
+    let head = GitService::get_head_commit(&skill.path).or(installation.git_commit_sha)?;
+    skill.branch_or_tag =
+        GitService::get_current_ref_name(&skill.path).or_else(|| skill.branch_or_tag.clone());
     skill.last_checked = chrono::Utc::now();
     if head.eq_ignore_ascii_case(&sha) {
         skill.latest_version = Some(skill.current_version.clone());
@@ -61,17 +62,22 @@ pub(crate) async fn refresh(mut skill: SkillMetadata) -> Option<SkillMetadata> {
             .timeout(std::time::Duration::from_secs(8))
             .build()
             .ok()?;
-        let mut response = client
-            .get(format!(
-                "https://raw.githubusercontent.com/{owner}/{repo}/{sha}/.claude-plugin/plugin.json"
-            ))
-            .header("User-Agent", "SkillSync-Desktop")
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
+        let mut response_opt = None;
+        for manifest_path in [".claude-plugin/plugin.json", "plugin.json"] {
+            let candidate = client
+                .get(format!(
+                    "https://raw.githubusercontent.com/{owner}/{repo}/{sha}/{manifest_path}"
+                ))
+                .header("User-Agent", "SkillSync-Desktop")
+                .send()
+                .await
+                .ok()?;
+            if candidate.status().is_success() {
+                response_opt = Some(candidate);
+                break;
+            }
         }
+        let mut response = response_opt?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.ok()? {
             if bytes.len() + chunk.len() > 64 * 1024 {

@@ -1,5 +1,6 @@
 use crate::errors::SkillSyncError;
 use crate::models::config::{AppConfig, MonitoredPathType};
+use crate::services::claude_plugin::ClaudePluginService;
 use crate::services::codex_plugin::CodexPluginService;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -69,7 +70,8 @@ impl ConfigService {
         let before = config.paths.monitored.len();
         config.paths.monitored.retain(|monitored| {
             !(monitored.item_type == MonitoredPathType::Skill
-                && CodexPluginService::is_legacy_cache_path(&monitored.path))
+                && (CodexPluginService::is_legacy_cache_path(&monitored.path)
+                    || ClaudePluginService::is_claude_plugin_managed_path(&monitored.path)))
         });
 
         let mut seen = HashSet::new();
@@ -132,5 +134,63 @@ mod tests {
         };
         assert!(!ConfigService::sanitize_monitored_paths(&mut config));
         assert_eq!(config.paths.monitored.len(), 1);
+    }
+
+    #[test]
+    fn sanitization_drops_claude_plugin_managed_skill_paths_but_keeps_plugins() {
+        let mut config = AppConfig {
+            paths: PathsConfig {
+                monitored: vec![
+                    MonitoredPath {
+                        id: "legacy-marketplace-skill".to_string(),
+                        path: PathBuf::from(
+                            "/tmp/.claude/plugins/marketplaces/claude-superskills/skills",
+                        ),
+                        scope: "claude".to_string(),
+                        item_type: MonitoredPathType::Skill,
+                        custom_label: None,
+                        enabled: true,
+                    },
+                    MonitoredPath {
+                        id: "legacy-cache-skill".to_string(),
+                        path: PathBuf::from("/tmp/.claude/plugins/cache/official/figma/1.0.0"),
+                        scope: "claude".to_string(),
+                        item_type: MonitoredPathType::Skill,
+                        custom_label: None,
+                        enabled: true,
+                    },
+                    MonitoredPath {
+                        id: "valid-marketplace-plugins".to_string(),
+                        path: PathBuf::from("/tmp/.claude/plugins/marketplaces"),
+                        scope: "claude".to_string(),
+                        item_type: MonitoredPathType::Plugin,
+                        custom_label: None,
+                        enabled: true,
+                    },
+                    MonitoredPath {
+                        id: "valid-claude-skills".to_string(),
+                        path: PathBuf::from("/tmp/.claude/skills"),
+                        scope: "claude".to_string(),
+                        item_type: MonitoredPathType::Skill,
+                        custom_label: None,
+                        enabled: true,
+                    },
+                ],
+                default_install_directory: std::env::temp_dir(),
+            },
+            ..AppConfig::default()
+        };
+
+        assert!(ConfigService::sanitize_monitored_paths(&mut config));
+        let ids: Vec<&str> = config
+            .paths
+            .monitored
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["valid-marketplace-plugins", "valid-claude-skills"]
+        );
     }
 }

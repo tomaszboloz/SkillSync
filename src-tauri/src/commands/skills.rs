@@ -398,28 +398,42 @@ pub async fn checkout_custom_version(
     skill_id: String,
     target_ref: String,
 ) -> Result<SkillMetadata, String> {
+    let trimmed_ref = target_ref.trim().to_string();
+    if trimmed_ref.is_empty() {
+        return Err("Docelowa wersja lub gałąź Git nie może być pusta".to_string());
+    }
+
     let all_skills = discover_skills();
     let mut skill = all_skills
         .into_iter()
         .find(|s| s.id == skill_id)
         .ok_or_else(|| format!("Skill with ID {} not found", skill_id))?;
 
-    // 1. Create backup snapshot first
-    let snapshot = BackupService::create_snapshot(&skill.path, &skill.id, &skill.current_version)
-        .map_err(|e| e.to_string())?;
-
-    // 2. Perform git checkout ref
-    if let Err(e) = GitService::checkout_ref(&skill.path, &target_ref) {
-        let _ = BackupService::restore_snapshot(&skill.path, &snapshot.backup_file_path);
-        return Err(e.to_string());
+    let owner_managed_plugin =
+        crate::services::claude_plugin::ClaudePluginService::installation_for_path(&skill.path)
+            .is_some()
+            || crate::services::claude_plugin::ClaudePluginService::marketplace_for_path(
+                &skill.path,
+            )
+            .is_some()
+            || crate::services::codex_plugin::CodexPluginService::installation_for_path(
+                &skill.path,
+            )
+            .is_some();
+    if !skill.is_git_repo || owner_managed_plugin {
+        return Err(crate::errors::SkillSyncError::UnsupportedUpdateMethod(format!(
+            "Zasób {} jest zarządzany przez adapter lub nie jest repozytorium Git; nie można ręcznie przełączyć ref '{}'",
+            skill.name, trimmed_ref
+        ))
+        .to_string());
     }
 
-    skill.current_version = target_ref;
-    skill.update_available = false;
-    skill.status = SkillStatus::UpToDate;
-    skill.last_checked = chrono::Utc::now();
+    // Clear any branch override so checkout switches to `trimmed_ref` across all locations.
+    skill.branch_override = None;
 
-    Ok(skill)
+    UpdateOrchestrator::update_skill_atomic(&skill, Some(trimmed_ref), false)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

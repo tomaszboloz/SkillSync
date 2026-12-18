@@ -16,6 +16,13 @@ impl BackupService {
         dir
     }
 
+    pub fn get_conflicts_dir() -> PathBuf {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let dir = home.join(".skillsync").join("conflicts");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
     pub fn create_snapshot(
         skill_path: &Path,
         skill_id: &str,

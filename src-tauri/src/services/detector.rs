@@ -1,4 +1,5 @@
 use crate::models::skill::{AgentScope, SkillMetadata, SkillStatus};
+use crate::services::claude_plugin::ClaudePluginService;
 use crate::services::codex_plugin::CodexPluginService;
 use crate::services::discovery::local_manifest_identity;
 use crate::services::git::GitService;
@@ -198,12 +199,65 @@ impl SkillDetector {
         alias
     }
 
-    fn manifest_path_rank(path: &Path, root: &Path) -> (usize, String) {
-        let depth = path
-            .strip_prefix(root)
-            .map(|relative| relative.components().count())
-            .unwrap_or(usize::MAX);
-        (depth, path.to_string_lossy().to_lowercase())
+    fn manifest_path_rank(path: &Path, root: &Path) -> (u8, usize, String) {
+        let Ok(relative) = path.strip_prefix(root) else {
+            return (u8::MAX, usize::MAX, path.to_string_lossy().to_lowercase());
+        };
+        let depth = relative.components().count();
+        if depth == 0 {
+            return (0, 0, String::new());
+        }
+        let first = relative
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let last = relative
+            .components()
+            .next_back()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let repo_name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let has_secondary_segment = relative.components().any(|component| {
+            let segment = component.as_os_str().to_string_lossy().to_lowercase();
+            matches!(
+                segment.as_str(),
+                "skill-data"
+                    | "tests"
+                    | "test"
+                    | "__tests__"
+                    | "evals"
+                    | "eval"
+                    | "fixtures"
+                    | "fixture"
+                    | "examples"
+                    | "example"
+                    | "tmp"
+                    | "temp"
+                    | "deprecated"
+                    | "archive"
+            ) || (segment.starts_with('.')
+                && !matches!(
+                    segment.as_str(),
+                    ".claude" | ".codex" | ".cursor" | ".agents"
+                ))
+        });
+        let tier = if has_secondary_segment {
+            4
+        } else if first == "skills" && !repo_name.is_empty() && last == repo_name {
+            1
+        } else if matches!(
+            first.as_str(),
+            "skills" | ".claude" | ".codex" | ".cursor" | ".agents"
+        ) {
+            2
+        } else {
+            3
+        };
+        (tier, depth, path.to_string_lossy().to_lowercase())
     }
 
     pub fn scan_directories(paths: &[PathBuf]) -> Vec<SkillMetadata> {
@@ -235,6 +289,7 @@ impl SkillDetector {
                     base_path,
                     &codex_installations,
                 )
+                || ClaudePluginService::is_claude_plugin_managed_path(base_path)
             {
                 continue;
             }
@@ -266,6 +321,7 @@ impl SkillDetector {
                             p,
                             &codex_installations,
                         )
+                        || ClaudePluginService::is_claude_plugin_managed_path(p)
                     {
                         entries.skip_current_dir();
                         continue;
@@ -396,7 +452,11 @@ impl SkillDetector {
 
     fn is_ignored_directory(name: &std::ffi::OsStr) -> bool {
         let s = name.to_string_lossy();
-        s == ".git" || s == "node_modules" || s == "target" || s == "dist"
+        s == ".git"
+            || s == "node_modules"
+            || s == "target"
+            || s == "dist"
+            || s.starts_with(".skillsync-conflicts-")
     }
 
     fn inspect_candidate_directory(dir: &Path, base_monitored: &Path) -> Option<SkillMetadata> {
@@ -1336,6 +1396,65 @@ metadata:
         assert_eq!(skills.len(), 1);
         assert!(skills.iter().all(|skill| skill.remote_url.is_none()));
         assert_eq!(skills[0].installed_locations.len(), 2);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prefers_skills_repo_named_directory_over_skill_data_fixtures() {
+        let root = fixture_root("repo-rank");
+        let repo_root = root.join("agent-browser");
+        fs::create_dir_all(&repo_root).unwrap();
+        let repo = git2::Repository::init(&repo_root).unwrap();
+        write_file(
+            &repo_root.join("skill-data/agentcore/SKILL.md"),
+            "---\nname: agentcore\n---\n# Data\n",
+        );
+        write_file(
+            &repo_root.join("skills/agent-browser/SKILL.md"),
+            "---\nname: agent-browser\n---\n# Main\n",
+        );
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["."].iter(), git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("SkillSync", "tests@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        let skills = SkillDetector::collapse_git_repositories(SkillDetector::scan_directories(
+            std::slice::from_ref(&repo_root),
+        ));
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "agent-browser");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn skips_claude_plugin_managed_directories_and_conflict_backups() {
+        let root = fixture_root("skip-claude-managed");
+        write_file(
+            &root.join(".claude/plugins/marketplaces/superskills/skills/demo/SKILL.md"),
+            "---\nname: demo\n---\n# Demo\n",
+        );
+        write_file(
+            &root.join(".claude/skills/.skillsync-conflicts-123/ghost/SKILL.md"),
+            "---\nname: ghost\n---\n# Ghost\n",
+        );
+        write_file(
+            &root.join(".claude/skills/real-skill/SKILL.md"),
+            "---\nname: real-skill\n---\n# Real\n",
+        );
+
+        let skills = SkillDetector::scan_directories(&[
+            root.join(".claude/plugins/marketplaces/superskills/skills"),
+            root.join(".claude/skills"),
+        ]);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "real-skill");
 
         let _ = fs::remove_dir_all(root);
     }
